@@ -38,7 +38,9 @@ def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depend
     if agent and not ok:
         t = _temp.get(agent.username)
         typed = (form_data.password or "").strip()   # a copied password often carries a space
-        if t and t[1] > time.time() and verify_password(typed, t[0]):
+        # copying "Pulse-xxxx" by double-click often grabs only the part after the dash
+        tries = [typed] if typed.startswith("Pulse-") else [typed, "Pulse-" + typed.lstrip("-")]
+        if t and t[1] > time.time() and any(verify_password(x, t[0]) for x in tries if x):
             agent.password_hash = t[0]   # the temporary password is now the password
             db.commit()
             _temp.pop(agent.username, None)
