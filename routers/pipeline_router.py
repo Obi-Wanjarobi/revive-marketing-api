@@ -157,6 +157,10 @@ def pipeline_summary(agent: Agent = Depends(get_current_agent)):
            "funded_this_month": 0, "funded_volume": 0.0, "funded_total": 0}
     for L in loans:
         g = _group(L.get("stage"))
+        # Active = the same rule as the CRM dashboard and Pulse Intelligence below:
+        # everything except Funded, Withdrawn and Application (2026-12-15, Boss: must match the CRM).
+        if (L.get("stage") or "?") not in ("Funded", "Withdrawn", "Application"):
+            out["active"] += 1
         cd = _parse_date(L.get("close"), now)
         in_month = bool(cd and (cd.year, cd.month) == (now.year, now.month))
         if g == "funded":
@@ -167,7 +171,6 @@ def pipeline_summary(agent: Agent = Depends(get_current_agent)):
             continue
         if g in ("closed", "prospect"):
             continue
-        out["active"] += 1
         if g in ("underwriting", "cond"):
             out["underwriting"] += 1
         if in_month:
