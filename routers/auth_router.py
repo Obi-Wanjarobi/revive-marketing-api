@@ -18,7 +18,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 # The first sign-in with it makes it the user's password. One request per user per 5 minutes; 40 per hour overall.
 TEMP_TTL = 30 * 60
 ASK_GAP = 5 * 60
-_temp: dict = {}      # username -> (password_hash, expires_at)
+_temp: dict = {}      # username -> [(password_hash, expires_at), ...] newest last, up to 5
 _asked: dict = {}     # username -> last request time
 _recent: list = []    # request times (global cap)
 
@@ -36,15 +36,21 @@ def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depend
     agent = db.query(Agent).filter(Agent.username == (form_data.username or "").strip()).first()
     ok = bool(agent) and verify_password(form_data.password, agent.password_hash)
     if agent and not ok:
-        t = _temp.get(agent.username)
         typed = (form_data.password or "").strip()   # a copied password often carries a space
         # copying "Pulse-xxxx" by double-click often grabs only the part after the dash
         tries = [typed] if typed.startswith("Pulse-") else [typed, "Pulse-" + typed.lstrip("-")]
-        if t and t[1] > time.time() and any(verify_password(x, t[0]) for x in tries if x):
-            agent.password_hash = t[0]   # the temporary password is now the password
+        live = [t for t in _temp.get(agent.username, []) if t[1] > time.time()]
+        # any unexpired emailed password works, not just the newest (emails with one subject stack up in a thread)
+        hit = next((t for t in reversed(live) if any(verify_password(x, t[0]) for x in tries if x)), None)
+        if hit:
+            agent.password_hash = hit[0]   # the temporary password is now the password
             db.commit()
             _temp.pop(agent.username, None)
             ok = True
+        else:
+            # no secrets here: only the shape of what arrived, to see why a sign-in missed
+            print(f"[auth] miss temps={len(live)} len={len(typed)} prefix={typed.startswith('Pulse-')} "
+                  f"spaces={typed != (form_data.password or '')} inner_space={' ' in typed}", flush=True)
     if not ok:
         raise HTTPException(status_code=401, detail="Invalid username or password")
     if not agent.active:
@@ -91,8 +97,15 @@ def forgot(payload: ForgotIn, db: Session = Depends(get_db)):
         f"<p>Your old password keeps working until you use this one. If you did not ask for this, ignore this email.</p>"
         f"<p>&mdash; Revive Capital</p>"
     )
-    _status, err = ar.send_email(agent.email, "Your Pulse Marketing sign-in", body)
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        stamp = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%I:%M:%S %p PT").lstrip("0")
+    except Exception:
+        stamp = time.strftime("%H:%M:%S UTC", time.gmtime(now))
+    _status, err = ar.send_email(agent.email, f"Pulse Marketing sign-in link ({stamp})", body)
     sent = err is None
     if sent:
-        _temp[agent.username] = (hash_password(pw), now + TEMP_TTL)
+        keep = [t for t in _temp.get(agent.username, []) if t[1] > now][-4:]
+        _temp[agent.username] = keep + [(hash_password(pw), now + TEMP_TTL)]
     return out
