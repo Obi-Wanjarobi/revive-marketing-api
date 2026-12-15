@@ -1,3 +1,5 @@
+import base64
+import html
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -31,11 +33,12 @@ def _token_out(agent: Agent):
 
 @router.post("/login")
 def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    agent = db.query(Agent).filter(Agent.username == form_data.username).first()
+    agent = db.query(Agent).filter(Agent.username == (form_data.username or "").strip()).first()
     ok = bool(agent) and verify_password(form_data.password, agent.password_hash)
     if agent and not ok:
         t = _temp.get(agent.username)
-        if t and t[1] > time.time() and verify_password(form_data.password, t[0]):
+        typed = (form_data.password or "").strip()   # a copied password often carries a space
+        if t and t[1] > time.time() and verify_password(typed, t[0]):
             agent.password_hash = t[0]   # the temporary password is now the password
             db.commit()
             _temp.pop(agent.username, None)
@@ -69,9 +72,25 @@ def forgot(payload: ForgotIn, db: Session = Depends(get_db)):
     agent = db.query(Agent).filter(Agent.username == name).first()
     if not agent or not agent.active or not agent.email:
         return out
-    from routers.agents_router import _temp_password, _send_login_email  # same email as an admin's "Email login"
-    pw = _temp_password()
-    sent, _err = _send_login_email(agent, pw)
+    from routers import agents_router as ar
+    if ar.send_email is None:
+        return out
+    pw = ar._temp_password()
+    # One-click sign-in: the details ride in the link's #fragment, which browsers never send to any server.
+    frag = base64.urlsafe_b64encode(f"{agent.username}:{pw}".encode()).decode().rstrip("=")
+    link = f"{ar.LOGIN_URL}/#signin={frag}"
+    body = (
+        f"<p>Hi {html.escape(agent.name or agent.username)},</p>"
+        f"<p>You asked to reset your Pulse Marketing password.</p>"
+        f"<p><a href=\"{link}\" style=\"display:inline-block;background:#1B3A6B;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:bold\">Sign in to Pulse Marketing</a></p>"
+        f"<p>The button works for 30 minutes. Or sign in by hand:<br>"
+        f"<b>Username:</b> {html.escape(agent.username)}<br>"
+        f"<b>Temporary password:</b> {html.escape(pw)}</p>"
+        f"<p>Your old password keeps working until you use this one. If you did not ask for this, ignore this email.</p>"
+        f"<p>&mdash; Revive Capital</p>"
+    )
+    _status, err = ar.send_email(agent.email, "Your Pulse Marketing sign-in", body)
+    sent = err is None
     if sent:
         _temp[agent.username] = (hash_password(pw), now + TEMP_TTL)
     return out
