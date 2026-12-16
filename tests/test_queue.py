@@ -68,7 +68,7 @@ def test_web_lead_gets_one_owner_and_clock():
     b = mk_agent(db, "Bob", created=datetime(2026, 1, 2))
     ids = []
     for i in range(4):
-        r = client.post("/leads", json={"first_name": f"L{i}", "phone": f"+1949555010{i}"},
+        r = client.post("/leads", json={"first_name": ["Ana", "Ben", "Cara", "Dev"][i], "email": f"lead{i}@mail.test", "phone": f"+1949555010{i}"},
                         headers={"X-Ingest-Key": "test-ingest-key-1234567890"})
         assert r.status_code == 200, r.text
         ids.append(r.json()["id"])
@@ -77,7 +77,13 @@ def test_web_lead_gets_one_owner_and_clock():
     assert owners.count(a.id) == 2 and owners.count(b.id) == 2
     c = db.get(Contact, ids[0])
     assert c.assigned_at is not None and '"intake_web"' in c.assignment_log
-    assert c.consent_call is False  # web claim never becomes consent
+    assert c.consent_call is True and c.consent_email is True   # owner policy 2026-12-15: callable on arrival
+    assert not c.consent_sms and "Inbound web form inquiry" in (c.consent_source or "")
+    for bad in ("asdfgh", "L0", "xxxx", "Qwerty", "bcdfg"):
+        r = client.post("/leads", json={"first_name": bad, "phone": "+19495550199"}, headers={"X-Ingest-Key": "test-ingest-key-1234567890"})
+        assert r.status_code == 422, (bad, r.status_code)
+    r = client.post("/leads", json={"first_name": "José", "last_name": "O'Neil-Peña", "phone": "+19495550188"}, headers={"X-Ingest-Key": "test-ingest-key-1234567890"})
+    assert r.status_code == 200, r.text
     db.close()
 
 

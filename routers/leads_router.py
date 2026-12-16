@@ -5,12 +5,10 @@ Security model (hardened after the System Integrity review, 2026-07-20):
 - AUTH: dedicated LEADS_INGEST_KEY via the X-Ingest-Key header, compared in
   constant time. No fallback to the internal service key; blank / placeholder /
   short keys are refused (fail closed).
-- CONSENT (TCPA): a public form submission is a CLAIM, not proof of consent.
-  This endpoint NEVER sets consent_call/sms/email to True -- that prevents a
-  third party from fabricating consent for a stranger's phone/email. The claim
-  is recorded in consent_source as "pending verification"; consent is only
-  turned on later through a verified path (double opt-in, or an authenticated
-  agent after human verification).
+- CONTACT (owner policy 2026-12-15, replaces the 2026-07-20 "claim only" rule):
+  a web-form lead is callable and emailable on arrival; the form is recorded in
+  consent_source. Do-not-call / suppression / unsubscribe still block contact,
+  and SMS is never switched on here.
 - PRIVACY: the response returns only {id, created}. It never echoes stored PII
   or suppression/DNC status, so it can't be used as a lookup / enumeration
   oracle.
@@ -94,6 +92,22 @@ class LeadResult(BaseModel):
     created: bool  # True = new contact created; False = matched an existing contact
 
 
+def _real_name(first, last) -> bool:
+    """Letters only (any language), spaces, . ' - ; at least 2 letters; no keyboard mash."""
+    name = f"{first or ''} {last or ''}".strip()
+    core = name.replace(" ", "").replace(".", "").replace("'", "").replace("-", "").replace("\u2019", "")
+    if len(core) < 2 or len(name) > 80 or not core.isalpha():
+        return False
+    low = core.lower()
+    if any(low[i] == low[i + 1] == low[i + 2] == low[i + 3] for i in range(len(low) - 3)):
+        return False
+    if any(m in low for m in ("asdf", "qwer", "zxcv", "test", "none", "xxx")):
+        return False
+    if low.isascii() and not any(v in low for v in "aeiouy"):
+        return False
+    return True
+
+
 @router.post(
     "",
     response_model=LeadResult,
@@ -105,6 +119,9 @@ def create_lead(payload: LeadIn, db: Session = Depends(get_db)):
     # 2026-11-14 (Boss): a lead without a valid phone number is not accepted.
     if not phone:
         raise HTTPException(status_code=422, detail="A valid phone number is required")
+    # 2026-12-15 (Boss): a lead whose name is not a name is not accepted.
+    if not _real_name(payload.first_name, payload.last_name):
+        raise HTTPException(status_code=422, detail="Please enter your real name")
 
     # Dedupe: match an existing contact by phone first, then email.
     existing = None
@@ -159,17 +176,27 @@ def create_lead(payload: LeadIn, db: Session = Depends(get_db)):
             pass
         db.add(contact)
 
-    # CONSENT: never auto-enabled here. Record the (unverified) claim so a later
-    # verification step can act on it. consent_* flags are left untouched -- new
-    # contacts stay at their model default (False); an already-verified existing
-    # contact's consent is not disturbed.
-    if claimed_channels and (not contact.consent_source or contact.consent_source.startswith("WEB FORM CLAIM")):
-        stamp = datetime.utcnow().strftime("%Y-%m-%d")
-        src = (payload.consent_source or payload.source or "Get Pre-Approved form")
-        contact.consent_source = (
-            "WEB FORM CLAIM (unverified, pending double opt-in) "
-            f"{stamp}: {src} [{','.join(claimed_channels)}]"
-        )[:250]
+    # CONTACTABLE ON ARRIVAL (owner policy, Jay Turner 2026-12-15): a person who
+    # sends this form asked to be contacted, so the lead goes straight into the call
+    # queue and can be emailed. Before this, every web lead sat uncalled until staff
+    # recorded consent by hand (26 of 31 leads Oct-Dec 2026 were never called).
+    # Still enforced elsewhere and NOT relaxed here: do-not-call / suppression
+    # (dnc_flag, is_suppressed), unsubscribes, quiet hours. Text messages stay OFF
+    # unless the form itself claimed SMS -- automated texts need the person's own
+    # written opt-in.
+    stamp = datetime.utcnow().strftime("%Y-%m-%d")
+    src = (payload.consent_source or payload.source or "website form")
+    if not suppressed:
+        if not contact.consent_call:
+            contact.consent_call = True
+        if email and not contact.consent_email and not getattr(contact, "unsubscribed_email", False):
+            contact.consent_email = True
+        if not contact.consent_source or contact.consent_source.startswith("WEB FORM CLAIM"):
+            contact.consent_source = (
+                f"Inbound web form inquiry {stamp}: {src}"
+                + (f" [claimed: {','.join(claimed_channels)}]" if claimed_channels else "")
+            )[:250]
+        contact.consent_timestamp = datetime.utcnow()
 
     # Defense-in-depth: reflect do-not-contact on the record if suppressed.
     if suppressed:
