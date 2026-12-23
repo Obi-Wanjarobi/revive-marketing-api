@@ -4,6 +4,7 @@ from sqlalchemy import text
 
 from database import Base, engine, SessionLocal
 from core.lead_flow import start_background_sweeper
+from routers import pulse_phone_router
 from routers import (
     auth_router, agents_router, contacts_router,
     campaigns_router, calls_router, blast_router,
@@ -61,6 +62,7 @@ app.include_router(agents_router.router)
 app.include_router(contacts_router.router)
 app.include_router(campaigns_router.router)
 app.include_router(calls_router.router)
+app.include_router(pulse_phone_router.router)
 app.include_router(blast_router.router)
 app.include_router(compliance_router.router)
 app.include_router(webhooks_router.router)
