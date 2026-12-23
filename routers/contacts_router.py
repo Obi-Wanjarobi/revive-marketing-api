@@ -1,11 +1,13 @@
 import csv
 import io
+import hmac
+import os
 import json
 from datetime import datetime
 
 import phonenumbers
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -15,6 +17,7 @@ from core.lead_flow import set_owner
 from models import (
     Contact,
     Agent,
+    AgentRole,
     SuppressedNumber,
     CampaignContact,
     CallSession,
@@ -121,6 +124,73 @@ def list_contacts(
         .order_by(Contact.created_at.desc().nullslast(), Contact.id.asc())
         .offset(offset).limit(limit).all()
     )
+
+
+class PulseProspectsRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    include_team: bool = False
+    archived: bool = False
+    after: str = Field(default="", max_length=100)
+
+
+@router.post("/pulse-prospects")
+def pulse_prospects(
+    request: PulseProspectsRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+    pulse_key: str | None = Header(default=None, alias="x-pulse-prospects-key"),
+):
+    expected = os.environ.get("PULSE_PROSPECTS_READ_KEY", "")
+    if len(expected) < 32 or not pulse_key or not hmac.compare_digest(
+        pulse_key.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="Not authorized")
+    response.headers["Cache-Control"] = "no-store"
+    agents = db.query(Agent).filter(
+        Agent.active.is_(True),
+        func.lower(Agent.email) == request.email.strip().lower(),
+    ).limit(2).all()
+    if len(agents) != 1:
+        raise HTTPException(status_code=403, detail="No matching active Marketing account")
+    agent = agents[0]
+    rows = db.query(Contact)
+    if not (request.include_team and agent.role == AgentRole.admin):
+        rows = rows.filter(Contact.assigned_agent_id == agent.id)
+    if request.archived:
+        rows = rows.filter(Contact.archived.is_(True))
+    else:
+        rows = rows.filter(Contact.archived.is_not(True))
+    if request.after:
+        rows = rows.filter(Contact.id > request.after)
+    page = rows.order_by(Contact.id.asc()).limit(51).all()
+    contacts = page[:50]
+    phones = {c.phone for c in contacts if c.phone}
+    emails = {c.email.lower() for c in contacts if c.email}
+    suppressions = db.query(SuppressedNumber).filter(
+        SuppressedNumber.phone.in_(phones) | func.lower(SuppressedNumber.email).in_(emails)
+    ).all() if phones or emails else []
+    blocked_phones = {s.phone for s in suppressions if s.phone}
+    blocked_emails = {s.email.lower() for s in suppressions if s.email}
+    items = []
+    for contact in contacts:
+        blocked = bool(contact.dnc_flag)
+        phone_blocked = contact.phone in blocked_phones
+        email_blocked = bool(contact.email and contact.email.lower() in blocked_emails)
+        items.append({
+            "id": contact.id,
+            "pulse_contact_id": contact.pulse_contact_id,
+            "name": " ".join(filter(None, [contact.first_name, contact.last_name])),
+            "phone": contact.phone,
+            "email": contact.email,
+            "source": contact.source,
+            "tags": contact.tags,
+            "dnc": blocked,
+            "call": bool(contact.phone and contact.consent_call and not (blocked or phone_blocked)),
+            "sms": bool(contact.phone and contact.consent_sms and not (blocked or phone_blocked or contact.unsubscribed_sms)),
+            "email_allowed": bool(contact.email and contact.consent_email and not (blocked or email_blocked or contact.unsubscribed_email)),
+            "created": contact.created_at,
+        })
+    return {"items": items, "next": contacts[-1].id if len(page) > 50 else None}
 
 
 @router.post("/import-csv")
