@@ -8,7 +8,7 @@ from datetime import datetime
 import phonenumbers
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Header, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import func
+from sqlalchemy import cast, func, or_, String
 from sqlalchemy.orm import Session
 
 from auth import get_current_agent
@@ -131,6 +131,7 @@ class PulseProspectsRequest(BaseModel):
     include_team: bool = False
     archived: bool = False
     after: str = Field(default="", max_length=100)
+    query: str = Field(default="", max_length=120)
 
 
 @router.post("/pulse-prospects")
@@ -160,6 +161,15 @@ def pulse_prospects(
         rows = rows.filter(Contact.archived.is_(True))
     else:
         rows = rows.filter(Contact.archived.is_not(True))
+    fields = [Contact.first_name, Contact.last_name, Contact.phone, Contact.email, Contact.source, Contact.tags]
+    stage_words = {"archived", "prospect", "lead"} if request.archived else {"prospect", "lead"}
+    for term in request.query.lower().split():
+        if term not in stage_words:
+            predicates = [func.lower(cast(field, String)).contains(term, autoescape=True) for field in fields]
+            digits = "".join(c for c in term if c.isascii() and c.isdigit())
+            if digits and len(digits) >= 3 and all(c in "+().-0123456789" for c in term):
+                predicates.append(Contact.phone.contains(digits, autoescape=True))
+            rows = rows.filter(or_(*predicates))
     if request.after:
         rows = rows.filter(Contact.id > request.after)
     page = rows.order_by(Contact.id.asc()).limit(51).all()
