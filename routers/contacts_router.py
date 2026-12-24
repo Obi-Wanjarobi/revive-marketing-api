@@ -132,6 +132,7 @@ class PulseProspectsRequest(BaseModel):
     archived: bool = False
     after: str = Field(default="", max_length=100)
     query: str = Field(default="", max_length=120)
+    contact_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,100}$")
 
 
 @router.post("/pulse-prospects")
@@ -161,6 +162,8 @@ def pulse_prospects(
         rows = rows.filter(Contact.archived.is_(True))
     else:
         rows = rows.filter(Contact.archived.is_not(True))
+    if request.contact_id:
+        rows = rows.filter(Contact.id == request.contact_id)
     fields = [Contact.first_name, Contact.last_name, Contact.phone, Contact.email, Contact.source, Contact.tags]
     stage_words = {"archived", "prospect", "lead"} if request.archived else {"prospect", "lead"}
     for term in request.query.lower().split():
