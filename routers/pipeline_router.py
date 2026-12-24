@@ -173,7 +173,7 @@ def _inbox_items(agent):
     payload = json.dumps({"email": address}).encode()
     req = urllib.request.Request(
         "https://q-central-production.up.railway.app/api/pulse/v1/marketing-priorities",
-        data=payload, headers={"Content-Type": "application/json", "X-Pulse-Priority-Key": key},
+        data=payload, headers={"Content-Type": "application/json", "X-Pulse-Priority-Key": key, "X-Q-Client": "1"},
         method="POST",
     )
     try:
