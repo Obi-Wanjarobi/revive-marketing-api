@@ -7,8 +7,7 @@ Reads the Pulse CRM full-pipeline backup (the same snapshot the CRM's
   GET /pipeline/summary       counts only (any logged-in agent)
   GET /pipeline/intelligence  PCRM "Pulse Intelligence" aggregates (any agent;
                               employee names only, no borrower data) PLUS the
-                              "Pulse Review — Top Priorities" loan list, which
-                              names borrowers and is returned to ADMINS ONLY.
+                              authenticated inbox priorities read from Project Q.
 
 Stage rules mirror mypulsecrm.com (tiles()/group() and the dashboard compute()).
 Lock / close dates use the loan record's own fields (lockExp|lock, close|
@@ -19,6 +18,8 @@ Env vars (Railway -> Marketing Engine -> revive-marketing-api -> Variables):
   PULSE_INTERNAL_KEY  = that service's INTERNAL_API_KEY (Boss pastes it)
 """
 import json
+import hmac
+import os
 import re
 import time
 import urllib.parse
@@ -26,16 +27,20 @@ import urllib.request
 from datetime import datetime
 
 import pytz
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
+
+from pydantic import BaseModel, Field
+from sqlalchemy import func
+from sqlalchemy.orm import Session
 
 from auth import get_current_agent
+from database import get_db
 from core.config import get_settings
-from models import Agent
+from models import Agent, Contact, SuppressedNumber
 
 router = APIRouter(prefix="/pipeline", tags=["pipeline"])
 
 _SNAP = {"at": 0.0, "data": None}
-_INBOX = {"at": 0.0, "data": None}
 _TTL_SECONDS = 60
 _TZ = pytz.timezone("America/Los_Angeles")
 _PROSPECT = {"Lead", "Prospect", "Pitched", "Pre-Qual", "Pre-Approved"}
@@ -126,27 +131,65 @@ def _load():
     return [L for L in loans if isinstance(L, dict)], data.get("saved")
 
 
+class PrioritySuppressionRequest(BaseModel):
+    addresses: list[str] = Field(max_length=75)
+
+
+@router.post("/priority-suppression")
+def priority_suppression(
+    body: PrioritySuppressionRequest, response: Response, db: Session = Depends(get_db),
+    key: str = Header(default="", alias="x-pulse-priority-key"),
+):
+    expected = os.environ.get("PULSE_PRIORITY_MARKETING_KEY", "")
+    if len(expected) < 32 or not key or not hmac.compare_digest(key.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Not authorized")
+    addresses = {a.strip().lower() for a in body.addresses if len(a) < 255 and re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[a-zA-Z]{2,}", a.strip())}
+    suppressed = {
+        email.lower() for (email,) in db.query(SuppressedNumber.email).filter(func.lower(SuppressedNumber.email).in_(addresses)).all()
+        if email
+    }
+    suppressed.update(
+        email.lower() for (email,) in db.query(Contact.email).filter(
+            func.lower(Contact.email).in_(addresses), Contact.dnc_flag.is_(True) | Contact.unsubscribed_email.is_(True)
+        ).all() if email
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {"suppressed": sorted(suppressed)}
+
+
+class _NoPriorityRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _inbox_items(agent):
-    """Pulse Review inbox triage (written twice daily by the scheduled Pulse Review into
-    snapshot key 'pulse_review_priorities'). Each item may carry `inbox` = the mailbox it
-    came from. Admins see every inbox; everyone else sees only items from their own inbox."""
-    s = get_settings()
-    if not s.pulse_api_base or not s.pulse_internal_key:
-        return None, None, "not_configured"
-    if _INBOX["data"] is None or time.time() - _INBOX["at"] >= _TTL_SECONDS:
-        try:
-            _INBOX["data"] = _fetch_snapshot(s.pulse_api_base, s.pulse_internal_key, "pulse_review_priorities")
-            _INBOX["at"] = time.time()
-        except Exception:
-            return None, None, "unreachable"
-    data = _INBOX["data"] or {}
-    items = [i for i in (data.get("items") or []) if isinstance(i, dict)]
-    is_admin = str(getattr(agent, "role", "")).split(".")[-1] == "admin"
-    if not is_admin:
-        me = str(getattr(agent, "email", "") or "").strip().lower()
-        items = [i for i in items if me and str(i.get("inbox") or "").strip().lower() == me]
-    keep = ("borrower", "loan", "action", "owner", "deadline", "urgent", "note", "inbox")
-    return [{k: i.get(k) for k in keep} for i in items][:25], data.get("saved"), ("all" if is_admin else "mine")
+    """Only the verified Marketing identity is forwarded. Q owns item-level authorization."""
+    key = os.environ.get("PULSE_PRIORITY_MARKETING_KEY", "")
+    address = str(agent.email or "").strip().lower()
+    if len(key) < 32:
+        return [], None, "not_configured"
+    if address not in {"jturner@myrevivecapital.com", "dkeay@myrevivecapital.com", "mochoa@myrevivecapital.com"}:
+        return [], None, "not_enrolled"
+    payload = json.dumps({"email": address}).encode()
+    req = urllib.request.Request(
+        "https://q-central-production.up.railway.app/api/pulse/v1/marketing-priorities",
+        data=payload, headers={"Content-Type": "application/json", "X-Pulse-Priority-Key": key},
+        method="POST",
+    )
+    try:
+        with urllib.request.build_opener(_NoPriorityRedirect()).open(req, timeout=7) as r:
+            reply = json.load(r)
+    except (OSError, ValueError):
+        return [], None, "unavailable"
+    status = reply.get("status")
+    if status != "ready":
+        return [], None, status or "unavailable"
+    data = reply.get("data") or {}
+    keep = ("id", "borrower", "loan", "action", "owner", "deadline", "urgent", "inbox", "source")
+    inboxes = None if address == "jturner@myrevivecapital.com" else {address}
+    items = [i for i in (data.get("items") or []) if isinstance(i, dict) and
+             (inboxes is None or i.get("inbox") in inboxes)]
+    return [{k: i.get(k) for k in keep} for i in items][:25], data.get("saved"), ("all" if inboxes is None else "mine")
 
 
 @router.get("/summary")
@@ -210,7 +253,8 @@ def _table(mp: dict):
 
 
 @router.get("/intelligence")
-def pipeline_intelligence(agent: Agent = Depends(get_current_agent)):
+def pipeline_intelligence(response: Response, agent: Agent = Depends(get_current_agent)):
+    response.headers["Cache-Control"] = "no-store"
     loans, saved = _load()
     now = datetime.now(_TZ)
     now_ts = now.timestamp()
