@@ -44,6 +44,8 @@ class PhoneRequest(BaseModel):
     email: str = Field(min_length=3, max_length=254)
     number: str = Field(default="", max_length=24)
     peer: bool = False
+    account_hash: str = Field(default="", max_length=64)
+    caller_id: str = Field(default="", max_length=19)
 
 
 def mode_key(mode):
@@ -114,6 +116,12 @@ def phone(mode: str, body: PhoneRequest, response: Response, db: Session = Depen
         r"[a-z0-9._%+\-]+@myrevivecapital\.com", email
     ) or (body.peer and mode != "staging"):
         raise HTTPException(403, "Phone unavailable for this account")
+    if mode == "production":
+        account_hash = hashlib.sha256(settings.twilio_account_sid.encode()).hexdigest()
+        if not hmac.compare_digest(account_hash.encode(), body.account_hash.encode()):
+            raise HTTPException(503, "Pulse and the browser line are configured for different Twilio accounts")
+        if not re.fullmatch(r"\+[1-9]\d{9,14}", body.caller_id):
+            raise HTTPException(503, "The business caller ID is unavailable")
     response.headers["Cache-Control"] = "no-store"
     caller = identity(email, mode, body.peer)
     if body.op == "token":
@@ -125,7 +133,7 @@ def phone(mode: str, body: PhoneRequest, response: Response, db: Session = Depen
                             settings.twilio_api_key_secret, identity=caller, ttl=900)
         token.add_grant(VoiceGrant(outgoing_application_sid=app_sid, incoming_allow=True))
         return {"token": token.to_jwt(), "staging": mode == "staging",
-                "caller_id": settings.twilio_from_number if mode == "production" else None}
+                "caller_id": body.caller_id if mode == "production" else None}
     if body.op != "dial":
         raise HTTPException(400, "Unknown phone action")
     number = body.number
@@ -133,14 +141,12 @@ def phone(mode: str, body: PhoneRequest, response: Response, db: Session = Depen
         if number != stage_number:
             raise HTTPException(403, "Staging can call only the other staging browser")
     else:
-        if not re.fullmatch(r"\+[1-9]\d{9,14}", number) or number == settings.twilio_from_number:
+        if not re.fullmatch(r"\+[1-9]\d{9,14}", number) or number == body.caller_id:
             raise HTTPException(400, "Enter a valid destination number")
-        if not re.fullmatch(r"\+[1-9]\d{9,14}", settings.twilio_from_number):
-            raise HTTPException(503, "The business caller ID is unavailable")
         if blocked(db, number):
             raise HTTPException(403, "The contact is restricted by calling permissions")
     return {"ticket": seal(mode, {"mode": mode, "identity": caller, "to": number,
-                                   "nonce": secrets.token_urlsafe(24), "expires": int(time.time()) + 65})}
+                                   "caller_id": body.caller_id, "nonce": secrets.token_urlsafe(24), "expires": int(time.time()) + 65})}
 
 
 @router.post("/{mode}/twiml")
@@ -178,7 +184,7 @@ async def twiml(mode: str, request: Request, db: Session = Depends(get_db)):
         if blocked(db, data["to"]):
             voice.hangup()
             return Response(str(voice), media_type="text/xml")
-        dial = Dial(caller_id=settings.twilio_from_number, answer_on_bridge=True, timeout=35)
+        dial = Dial(caller_id=data["caller_id"], answer_on_bridge=True, timeout=35)
         dial.number(data["to"])
     voice.append(dial)
     return Response(str(voice), media_type="text/xml")
